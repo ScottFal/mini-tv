@@ -1,0 +1,50 @@
+Mini TV: keep the RTP timestamps on real time.
+Upstream 4.3.1 only counts the frames it sent, so after a radio stall (Wi-Fi and Bluetooth share one on the Zero 2 W)
+or a gap from the player every later packet is stamped too old. AirPods drop late audio: silent until reconnected,
+while the TV still sees a healthy stream. When more than 50 ms late: move the timestamp and the pacing to now.
+--- a/src/a2dp-sbc.c
++++ b/src/a2dp-sbc.c
+@@ -187,6 +187,10 @@
+ 	struct rtp_state rtp = { .synced = false };
+ 	/* RTP clock frequency equal to audio samplerate */
+ 	rtp_state_init(&rtp, samplerate, samplerate);
++
++	/* real time at which the stream (re)started and frames sent since then */
++	struct timespec rtp_ts0 = { 0 };
++	int64_t rtp_frames = -1;
+ 
+ 	debug_transport_pcm_thread_loop(t_pcm, "START");
+ 	for (ba_transport_pcm_state_set_running(t_pcm);;) {
+@@ -245,6 +249,24 @@
+ 
+ 		if (sbc_frames > 0) {
+ 
++			struct timespec now;
++			gettimestamp(&now);
++			if (rtp_frames < 0) {
++				rtp_ts0 = now;
++				rtp_frames = 0;
++			}
++			const int64_t elapsed_us = (int64_t)(now.tv_sec - rtp_ts0.tv_sec) * 1000000 +
++				(now.tv_nsec - rtp_ts0.tv_nsec) / 1000;
++			const int64_t late = elapsed_us * samplerate / 1000000 - rtp_frames;
++			if (late > samplerate / 20) {
++				warn("Audio stream %d ms late: resynchronized", (int)(late * 1000 / samplerate));
++				rtp_state_update(&rtp, late);
++				rtp_ts0 = now;
++				rtp_frames = 0;
++				/* pace from now on too, instead of rushing to catch up */
++				io.asrs.frames = 0;
++				asrsync_init(&io.asrs, samplerate);
++			}
+ 			rtp_state_new_frame(&rtp, rtp_header);
+ 			rtp_media_header->frame_count = sbc_frames;
+ 
+@@ -259,6 +281,7 @@
+ 			asrsync_sync(&io.asrs, pcm_frames);
+ 			/* move forward RTP timestamp clock */
+ 			rtp_state_update(&rtp, pcm_frames);
++			rtp_frames += pcm_frames;
+ 
+ 			/* update busy delay (encoding overhead) */
+ 			t_pcm->delay = asrsync_get_busy_usec(&io.asrs) / 100;
